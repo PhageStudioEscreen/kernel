@@ -638,6 +638,9 @@ struct phy_device {
 	unsigned link:1;
 	unsigned autoneg_complete:1;
 
+	/* Link down timeout counter (for auto-restart autoneg) */
+	int link_timeout;
+
 	/* Interrupts are enabled */
 	unsigned interrupts:1;
 	unsigned irq_suspended:1;

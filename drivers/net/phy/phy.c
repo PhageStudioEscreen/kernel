@@ -719,6 +719,7 @@ EXPORT_SYMBOL(phy_config_aneg);
 static int phy_check_link_status(struct phy_device *phydev)
 {
 	int err;
+	int bmsr, bmcr, reg11;
 
 	lockdep_assert_held(&phydev->lock);
 
@@ -731,6 +732,46 @@ static int phy_check_link_status(struct phy_device *phydev)
 	err = phy_read_status(phydev);
 	if (err)
 		return err;
+
+	bmsr = phy_read(phydev, MII_BMSR);
+	bmcr = phy_read(phydev, MII_BMCR);
+	reg11 = phy_read(phydev, 0x11);
+	pr_debug("phy_poll: addr=%d link=%d speed=%d duplex=%d state=%s bmsr=0x%04x bmcr=0x%04x reg11=0x%04x timeout=%d\n",
+		phydev->mdio.addr, phydev->link, phydev->speed,
+		phydev->duplex, phy_state_to_str(phydev->state),
+		bmsr >= 0 ? bmsr : 0xffff, bmcr >= 0 ? bmcr : 0xffff,
+		reg11 >= 0 ? reg11 : 0xffff, phydev->link_timeout);
+
+	/* If PHY is in power-down mode, wake it up */
+	if (bmcr >= 0 && (bmcr & BMCR_PDOWN)) {
+		pr_debug("phy_poll: PHY is in power-down mode, waking up\n");
+		phy_set_bits(phydev, MII_BMCR, BMCR_ANENABLE);
+		phy_clear_bits(phydev, MII_BMCR, BMCR_PDOWN);
+	}
+
+	/* If in NOLINK state, soft reset PHY every 3 polls (3 seconds) */
+	if (phydev->state == PHY_NOLINK) {
+		phydev->link_timeout++;
+		if (phydev->link_timeout >= 3) {
+			pr_debug("phy_poll: Link timeout %d seconds, reset PHY\n",
+				phydev->link_timeout);
+
+			/* Power-cycle analog frontend by suspend/resume.
+			 * BMCR_PDOWN clears analog circuits including Energy Detect;
+			 * clearing it forces full re-initialization,
+			 * identical to ifconfig down/up behavior. */
+			genphy_suspend(phydev);
+			msleep(20);
+			genphy_resume(phydev);
+			msleep(50);
+			genphy_restart_aneg(phydev);
+			pr_debug("phy_poll: PHY power-cycle done, aneg restarted\n");
+
+			phydev->link_timeout = 0;
+		}
+	} else {
+		phydev->link_timeout = 0;
+	}
 
 	if (phydev->link && phydev->state != PHY_RUNNING) {
 		phy_check_downshift(phydev);
