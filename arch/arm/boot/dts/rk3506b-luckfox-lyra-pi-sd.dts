@@ -5,14 +5,15 @@
 
 /dts-v1/;
 
-#include "rk3506-luckfox-lyra-ultra.dtsi"
+#include "rk3506-luckfox-lyra.dtsi"
+#include "rk3506-luckfox-lyra-dsi.dtsi"
 
 / {
 	model = "Luckfox Lyra Pi";
 	compatible = "rockchip,rk3506g-demo-display-control", "rockchip,rk3506";
 
 	chosen {
-		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 storagemedia=sd root=/dev/mmcblk0p3 rootfstype=ext4 rootwait snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
+		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
 	};
 
 	es8311_sound: es8311-sound {
@@ -30,6 +31,12 @@
 
 	};
 
+	wireless_bluetooth: wireless-bluetooth {
+		compatible = "bluetooth-platdata";
+		BT,power_gpio = <&gpio1 RK_PC5 GPIO_ACTIVE_HIGH>;
+		status = "okay";
+	};
+
 	vcc3v3_lcd: vcc3v3-lcd {
 		status = "okay";
 		compatible = "regulator-fixed";
@@ -42,7 +49,7 @@
 
 /**********media**********/
 &mmc{
-	/* For Sdmmc */
+	/* For SDMMC */
 	max-frequency = <52000000>;
 	bus-width = <4>;
 	no-sdio;
@@ -265,4 +272,13 @@
 		};
 	};
 
+};
+
+/**********watchdog**********/
+&wdt0 {
+        status = "okay";
+};
+
+&wdt1 {
+        status = "okay";
 };

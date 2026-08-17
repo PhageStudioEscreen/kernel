@@ -5,31 +5,16 @@
 
 /dts-v1/;
 
-#include "rk3506-luckfox-lyra-ultra.dtsi"
+#include "rk3506-luckfox-lyra.dtsi"
+#include "rk3506-luckfox-lyra-dsi.dtsi"
 #include "rk3506-amp.dtsi"
 
 / {
-	model = "Luckfox Lyra RK3506B AMP";
+	model = "Luckfox Lyra RK3506G AMP";
 	compatible = "rockchip,rk3506g-demo-display-control", "rockchip,rk3506";
 
 	chosen {
-		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 root=ubi0:rootfs ubi.mtd=3 rootfstype=ubifs rootwait snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
-	};
-
-	dsm_sound: dsm-sound {
-		status = "okay";
-		compatible = "simple-audio-card";
-		simple-audio-card,format = "i2s";
-		simple-audio-card,mclk-fs = <256>;
-		simple-audio-card,name = "rockchip-dsm-sound";
-		simple-audio-card,bitclock-master = <&dsm_master>;
-		simple-audio-card,frame-master = <&dsm_master>;
-		simple-audio-card,cpu {
-			sound-dai = <&sai3>;
-		};
-		dsm_master: simple-audio-card,codec {
-			sound-dai = <&acdcdig_dsm>;
-		};
+		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
 	};
 
 	vcc3v3_lcd: vcc3v3-lcd {
@@ -147,4 +132,24 @@
 			rockchip,pins = <1 RK_PC4 RK_FUNC_GPIO &pcfg_pull_up>;
 		};
 	};
+
+	sdmmc {
+		/omit-if-no-ref/
+		sdmmc_pwren: sdmmc-pwren {
+			rockchip,pins = <1 RK_PB7 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+
+		sdmmc_det: sdmmc-det {
+			rockchip,pins = <1 RK_PB6 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+};
+
+/**********watchdog**********/
+&wdt0 {
+        status = "okay";
+};
+
+&wdt1 {
+        status = "okay";
 };

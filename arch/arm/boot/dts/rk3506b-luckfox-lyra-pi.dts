@@ -5,14 +5,15 @@
 
 /dts-v1/;
 
-#include "rk3506-luckfox-lyra-ultra.dtsi"
+#include "rk3506-luckfox-lyra.dtsi"
+#include "rk3506-luckfox-lyra-dsi.dtsi"
 
 / {
 	model = "Luckfox Lyra Pi";
 	compatible = "rockchip,rk3506g-demo-display-control", "rockchip,rk3506";
 
 	chosen {
-		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 root=/dev/mmcblk0p3 rootfstype=ext4 rootwait snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
+		bootargs = "earlycon=uart8250,mmio32,0xff0a0000 console=tty1 console=ttyFIQ0 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
 	};
 
 	es8311_sound: es8311-sound {
@@ -28,6 +29,12 @@
 			sound-dai = <&es8311>;
 		};
 
+	};
+
+	wireless_bluetooth: wireless-bluetooth {
+		compatible = "bluetooth-platdata";
+		BT,power_gpio = <&gpio1 RK_PC5 GPIO_ACTIVE_HIGH>;
+		status = "okay";
 	};
 
 	vcc3v3_lcd: vcc3v3-lcd {
@@ -251,4 +258,24 @@
 				<2 RK_PB5 RK_FUNC_GPIO &pcfg_pull_down>;
 		};
 	};
+
+	sdmmc {
+		/omit-if-no-ref/
+		sdmmc_pwren: sdmmc-pwren {
+			rockchip,pins = <1 RK_PB7 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+
+		sdmmc_det: sdmmc-det {
+			rockchip,pins = <1 RK_PB6 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+};
+
+/**********watchdog**********/
+&wdt0 {
+        status = "okay";
+};
+
+&wdt1 {
+        status = "okay";
 };
