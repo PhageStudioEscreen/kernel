@@ -2248,6 +2248,9 @@ int hid_connect(struct hid_device *hdev, unsigned int connect_mask)
 	case BUS_AMD_SFH:
 		bus = "SENSOR HUB";
 		break;
+	case BUS_RS232:
+		bus = "RS232";
+		break;
 	default:
 		bus = "<UNKNOWN>";
 	}
