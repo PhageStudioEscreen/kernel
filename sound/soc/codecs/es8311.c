@@ -545,7 +545,7 @@ static int es8311_regs_init(struct snd_soc_component *component)
 	snd_soc_component_write(component, ES8311_GP_REG45, 0x00);
 	/* set ADC/DAC CLK */
 	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG01, 0x30);
-	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG02, 0x00);
+	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG02, 0x18);
 	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG03, 0x10);
 	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG04, 0x10);
 	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG05, 0x00);
@@ -561,7 +561,7 @@ static int es8311_regs_init(struct snd_soc_component *component)
 	/* power up analog */
 	snd_soc_component_write(component, ES8311_SYSTEM_REG0D, 0x01);
 	/* power up digital */
-	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG01, 0x3F);
+	snd_soc_component_write(component, ES8311_CLK_MANAGER_REG01, 0xBF);
 	/* set adc hpf, ADC_EQ bypass */
 	snd_soc_component_write(component, ES8311_ADC_REG1C, 0x6A);
 	/* ensure select Mic1p-Mic1n by default. */
