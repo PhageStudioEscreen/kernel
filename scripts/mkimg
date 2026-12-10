@@ -51,6 +51,18 @@ LOGO_PATH=${srctree}/logo.bmp
 LOGO_KERNEL_PATH=${srctree}/logo_kernel.bmp
 [ -f ${LOGO_KERNEL_PATH} ] && LOGO_KERNEL=logo_kernel.bmp
 
+LOGO_ERROR_PATH=${srctree}/logo_error.bmp
+[ -f ${LOGO_ERROR_PATH} ] && LOGO_ERROR=logo_error.bmp
+
+LOGO_FASTBOOT_PATH=${srctree}/logo_fastboot.bmp
+[ -f ${LOGO_FASTBOOT_PATH} ] && LOGO_FASTBOOT=logo_fastboot.bmp
+
+LOGO_LOADER_PATH=${srctree}/logo_loader.bmp
+[ -f ${LOGO_LOADER_PATH} ] && LOGO_LOADER=logo_loader.bmp
+
+LOGO_UBOOT_PATH=${srctree}/logo_uboot.bmp
+[ -f ${LOGO_UBOOT_PATH} ] && LOGO_UBOOT=logo_uboot.bmp
+
 KERNEL_IMAGE_PATH=${objtree}/arch/${ARCH}/boot/Image
 KERNEL_IMAGE_ARG="--kernel ${KERNEL_IMAGE_PATH}"
 if [ "${ARCH}" == "arm" ]; then
@@ -236,6 +248,18 @@ if [ -x ${srctree}/scripts/bmpconvert ]; then
 	if [ -f ${LOGO_KERNEL_PATH} ]; then
 		${srctree}/scripts/bmpconvert ${LOGO_KERNEL_PATH};
 	fi
+	if [ -f ${LOGO_ERROR_PATH} ]; then
+		${srctree}/scripts/bmpconvert ${LOGO_ERROR_PATH};
+	fi
+	if [ -f ${LOGO_FASTBOOT_PATH} ]; then
+		${srctree}/scripts/bmpconvert ${LOGO_FASTBOOT_PATH};
+	fi
+	if [ -f ${LOGO_LOADER_PATH} ]; then
+		${srctree}/scripts/bmpconvert ${LOGO_LOADER_PATH};
+	fi
+	if [ -f ${LOGO_UBOOT_PATH} ]; then
+		${srctree}/scripts/bmpconvert ${LOGO_UBOOT_PATH};
+	fi
 fi
 
 if [ "${srctree}" != "${objtree}" ]; then
@@ -245,9 +269,21 @@ if [ "${srctree}" != "${objtree}" ]; then
 	if [ -f ${LOGO_KERNEL_PATH} ]; then
 		cp -a ${LOGO_KERNEL_PATH} ${objtree}/;
 	fi
+	if [ -f ${LOGO_ERROR_PATH} ]; then
+		cp -a ${LOGO_ERROR_PATH} ${objtree}/;
+	fi
+	if [ -f ${LOGO_FASTBOOT_PATH} ]; then
+		cp -a ${LOGO_FASTBOOT_PATH} ${objtree}/;
+	fi
+	if [ -f ${LOGO_LOADER_PATH} ]; then
+		cp -a ${LOGO_LOADER_PATH} ${objtree}/;
+	fi
+	if [ -f ${LOGO_UBOOT_PATH} ]; then
+		cp -a ${LOGO_UBOOT_PATH} ${objtree}/;
+	fi
 fi
-scripts/resource_tool ${DTB_PATH} ${LOGO} ${LOGO_KERNEL} >/dev/null
-echo "  Image:  resource.img (with ${DTB} ${LOGO} ${LOGO_KERNEL}) is ready"
+scripts/resource_tool ${DTB_PATH} ${LOGO} ${LOGO_ERROR} ${LOGO_FASTBOOT} ${LOGO_LOADER} ${LOGO_UBOOT} ${LOGO_KERNEL} >/dev/null
+echo "  Image:  resource.img (with ${DTB} ${LOGO} ${LOGO_ERROR} ${LOGO_FASTBOOT} ${LOGO_LOADER} ${LOGO_UBOOT} ${LOGO_KERNEL}) is ready"
 
 if [ -f "${BOOT_IMG}" ]; then
 	if file -L -p -b ${BOOT_IMG} | grep -q 'Device Tree Blob' ; then
