@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2024 Rockchip Electronics Co., Ltd.
+ * PhageStudio EScreen 2.29 Board Device Tree Include
+ *
+ * RK3506G2, TF-card (SDMMC) boot. Hardware confirmed from SCH.pdf.
+ *
+ * Differences from EScreen 1.91:
+ *   - Storage : eMMC -> TF card on the same &mmc controller (SD High-Speed)
+ *   - Display : MIPI-DSI 1-lane -> 2-lane; panel reset moved to GPIO0_B5 (LCM_RST)
+ *   - Backlight: PWM on GPIO0_A5 (LCD_BL) driving an external boost (U3)
+ *   - Touch   : I2C2 (GPIO0_C0/C1) controller = CST863U; IRQ = GPIO0_A2
+ *   - Audio   : no ES8311; built-in ACODEC used for MIC capture only (no speaker)
+ *   - WiFi/BT : RTL8723DU over USB (usb20_otg1); module power = GPIO0_C2 (WIFIBT_PWR)
+ *
+ * NOTE: GPIO0_B3 is WIFI_DISABLE on this board (NOT a mute key as on 191).
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/display/media-bus-format.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include <dt-bindings/display/drm_mipi_dsi.h>
+#include <dt-bindings/display/rockchip_vop.h>
+#include <dt-bindings/input/rk-input.h>
+#include <dt-bindings/sensor-dev.h>
+#include <dt-bindings/suspend/rockchip-rk3506.h>
+#include "rk3506.dtsi"
+
+/ {
+	/*
+	 * Audio: built-in ACODEC, MIC capture only (no speaker on 229).
+	 * Analog electret mic on ACODEC_MIC_P/N -> internal codec ADC -> sai4 (I2S).
+	 */
+	acodec_sound: acodec-sound {
+		status = "okay";
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "rk3506-acodec-mic";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <1024>;
+		simple-audio-card,bitclock-master = <&codec_master>;
+		simple-audio-card,frame-master = <&codec_master>;
+		simple-audio-card,cpu {
+			sound-dai = <&sai4>;
+		};
+		codec_master: simple-audio-card,codec {
+			sound-dai = <&audio_codec>;
+		};
+	};
+
+	fiq_debugger: fiq-debugger {
+		compatible = "rockchip,fiq-debugger";
+		rockchip,serial-id = <0>;
+		rockchip,wake-irq = <0>;
+		rockchip,irq-mode-enable = <1>;
+		rockchip,baudrate = <1500000>;	/* Only 115200 and 1500000 */
+		interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/*
+	 * WiFi/BT module power (RTL8723DU). WIFIBT_PWR = GPIO0_C2, active-high.
+	 * Driven high at boot so the USB WiFi/BT module is powered.
+	 */
+	vcc_wifibt: vcc-wifibt {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-wifibt";
+		regulator-always-on;
+		regulator-boot-on;
+		enable-gpios = <&gpio0 RK_PC2 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc_3v3>;
+	};
+
+	/*
+	 * TODO(229): buttons / LEDs.
+	 * User confirmed 229 has buttons and/or an LED but the pins/functions
+	 * are not yet known. GPIO0_B3 = WIFI_DISABLE (not a key).
+	 * Add gpio-keys / gpio-leds here once the pins are provided.
+	 */
+
+	/* Core-module power rails (same as EScreen 1.91 / RK3506 SOM). */
+	vcc_sys: vcc-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sys";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
+
+	vdd_0v9_stb: vdd-0v9-stb {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_0v9_stb";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <900000>;
+		regulator-max-microvolt = <900000>;
+		vin-supply = <&vcc_sys>;
+	};
+
+	vdd_0v9: vdd-0v9 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_0v9";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <900000>;
+		regulator-max-microvolt = <900000>;
+		vin-supply = <&vdd_0v9_stb>;
+	};
+
+	vdd_cpu: vdd-cpu {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_cpu";
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-min-microvolt = <900000>;
+		regulator-max-microvolt = <900000>;
+		vin-supply = <&vcc_sys>;
+	};
+
+	vcc_ddr: vcc-ddr {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_ddr";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <1350000>;
+		regulator-max-microvolt = <1350000>;
+		vin-supply = <&vcc_sys>;
+	};
+
+	vcc_1v8: vcc-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_1v8";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vcc_sys>;
+	};
+
+	vcc_3v3_stb: vcc-3v3-stb {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_3v3_stb";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vcc_sys>;
+	};
+
+	vcc_3v3: vcc-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_3v3";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vcc_3v3_stb>;
+	};
+
+	/*
+	 * Backlight: LCD_BL = GPIO0_A5 (rm_io5_pwm0_ch0), PWM dimming of the
+	 * external boost LED driver (U3 CTRL pin).
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0_4ch_0 0 25000 0>;
+		brightness-levels = <0 4 8 16 32 64 128 192 255>;
+		default-brightness-level = <8>;
+		power-supply = <&vcc_3v3>;
+	};
+};
+
+/**********cpu**********/
+&cpu0 {
+	cpu-supply = <&vdd_cpu>;
+	status = "okay";
+};
+
+/**********display**********/
+&display_subsystem {
+	logo-memory-region = <&drm_logo>;
+	status = "okay";
+};
+
+&cma {
+	size = <0x2000000>;
+};
+
+&route_dsi {
+	status = "okay";
+};
+
+&vop {
+	status = "okay";
+};
+
+&rga2 {
+	status = "okay";
+};
+
+&dsi_dphy {
+	status = "okay";
+};
+
+&dsi_in_vop {
+	status = "okay";
+};
+
+&pwm0_4ch_0 {
+	pinctrl-names = "active";
+	pinctrl-0 = <&rm_io5_pwm0_ch0>;
+	status = "okay";
+};
+
+&dsi {
+	status = "okay";
+
+	dsi_panel: panel@0 {
+		status = "okay";
+		compatible = "simple-panel-dsi";
+		reg = <0>;
+		power-supply = <&vcc_3v3>;
+		backlight = <&backlight>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dsi_panel_reset>;
+
+		/* LCM_RST = GPIO0_B5 */
+		reset-gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_LOW>;
+
+		prepare-delay-ms = <20>;
+		reset-delay-ms = <1>;
+		init-delay-ms = <120>;
+		enable-delay-ms = <10>;
+		disable-delay-ms = <10>;
+		unprepare-delay-ms = <20>;
+
+		bus-format = <MEDIA_BUS_FMT_RGB888_1X24>;
+		dsi,flags = <(MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+			       MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_NO_EOT_PACKET)>;
+		dsi,format = <MIPI_DSI_FMT_RGB888>;
+		dsi,lanes = <2>;	/* 2-lane on 229 */
+		width-mm = <24>;
+		height-mm = <54>;
+
+		/*
+		 * TODO(229): the panel-init-sequence and display-timings below are
+		 * placeholders inherited from 191 and MUST be replaced with the real
+		 * 229 panel data (init sequence, resolution, porch/timing). The user
+		 * will provide the exact 229 panel initialization sequence.
+		 */
+		panel-init-sequence = [
+			15 00 02 FE 04
+			15 00 02 6A 00
+			15 00 02 FE 05
+			15 00 02 05 00
+			15 00 02 FE 07
+			15 00 02 07 4F
+			15 00 02 FE 01
+			15 00 02 2A 02
+			15 00 02 2B 73
+			15 00 02 FE 0A
+			15 00 02 29 10
+			15 00 02 FE 00
+			15 00 02 C2 03
+			15 00 02 35 00
+			15 00 02 36 00
+			15 00 02 3A 77
+			15 00 02 51 00
+			05 14 01 11
+			05 14 01 29
+			15 02 02 51 90
+		];
+
+		panel-exit-sequence = [
+			05 14 01 28
+			05 78 01 10
+		];
+
+		disp_timings0: display-timings {
+			native-mode = <&dsi_timing0>;
+
+			dsi_timing0: timing0 {
+				clock-frequency = <11200000>;
+
+				hactive = <240>;
+				vactive = <536>;
+
+				vsync-len = <8>;
+				vback-porch = <15>;
+				vfront-porch = <24>;
+
+				hsync-len = <20>;
+				hback-porch = <40>;
+				hfront-porch = <20>;
+
+				vsync-active = <0>;
+				hsync-active = <0>;
+				de-active = <0>;
+				pixelclk-active = <0>;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				panel_in_dsi: endpoint {
+					remote-endpoint = <&dsi_out_panel>;
+				};
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			dsi_out_panel: endpoint {
+				remote-endpoint = <&panel_in_dsi>;
+			};
+		};
+	};
+};
+
+/**********audio**********/
+/*
+ * Built-in codec for MIC capture on 229. sai4 is the I2S controller feeding
+ * the internal codec; the analog mic is on dedicated ACODEC_MIC_P/N pins
+ * (no external I2S/codec pins and no ES8311).
+ */
+&sai4 {
+	status = "okay";
+};
+
+&audio_codec {
+	status = "okay";
+};
+
+/**********touch**********/
+/*
+ * Touch controller = CST863U (Sitronix) on I2C2.
+ *   TP_SCL = GPIO0_C0 (rm_io16, i2c2_scl)
+ *   TP_SDA = GPIO0_C1 (rm_io17, i2c2_sda)
+ *   TP_IRQ = GPIO0_A2
+ * NOTE: this kernel tree has NO cst863 driver yet. The node is left disabled
+ * until the CST863U driver is added (see device/rockchip/.../README or the
+ * board README). Confirm the I2C address (commonly 0x15) before enabling.
+ */
+&i2c2 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm_io16_i2c2_scl &rm_io17_i2c2_sda>;
+	clock-frequency = <400000>;
+
+	touch@15 {
+		status = "disabled";	/* enable once CST863U driver is available */
+		compatible = "sitronix,cst863u";
+		reg = <0x15>;
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PA2 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tp_irq>;
+	};
+};
+
+/**********pinctrl**********/
+&pinctrl {
+	dsi-panel {
+		/* LCM_RST = GPIO0_B5 */
+		dsi_panel_reset: dsi-panel-reset {
+			rockchip,pins =
+				<0 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	touch {
+		/* TP_IRQ = GPIO0_A2 */
+		tp_irq: tp-irq {
+			rockchip,pins =
+				<0 RK_PA2 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	sdmmc {
+		/* SDMMC_DET = GPIO0_B4 */
+		sdmmc_det: sdmmc-det {
+			rockchip,pins =
+				<0 RK_PB4 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	rm_io16 {
+		rm_io16_i2c2_scl: rm-io16-i2c2-scl {
+			rockchip,pins =
+				<0 RK_PC0 34 &pcfg_pull_up>;
+		};
+	};
+
+	rm_io17 {
+		rm_io17_i2c2_sda: rm-io17-i2c2-sda {
+			rockchip,pins =
+				<0 RK_PC1 35 &pcfg_pull_up>;
+		};
+	};
+};
+
+/**********storage (TF card)**********/
+&mmc {
+	/* TF card on the shared SDMMC controller (191 used this for eMMC). */
+	max-frequency = <50000000>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cd-gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_LOW>;
+	disable-wp;
+	no-sdio;
+	no-mmc;
+	vmmc-supply = <&vcc_3v3>;
+	vqmmc-supply = <&vcc_1v8>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc_bus4_pins &sdmmc_clk_pins &sdmmc_cmd_pins &sdmmc_det>;
+	status = "okay";
+};
+
+/**********adc**********/
+/* SARADC CH2 = BAT_TEMP (battery thermistor) on 229. CH0/1/3 are NC. */
+&saradc {
+	vref-supply = <&vcc_1v8>;
+	status = "okay";
+};
+
+&tsadc {
+	status = "disabled";
+};
+
+/**********usb**********/
+/* RTL8723DU (WiFi/BT) hangs off usb20_otg1 in host mode. */
+&usb20_otg0 {
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&usb20_otg1 {
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb2phy {
+	status = "okay";
+};
+
+&u2phy_otg0 {
+	status = "okay";
+};
+
+&u2phy_otg1 {
+	status = "okay";
+};
