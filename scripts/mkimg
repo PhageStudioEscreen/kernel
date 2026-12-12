@@ -45,22 +45,38 @@ if [ "${ARCH}" == "" ]; then
 	fi
 fi
 
-LOGO_PATH=${srctree}/logo.bmp
+# Per-board logo sets: when a directory logo/<dtb-basename>/ exists in the
+# kernel tree, its BMPs take precedence over the flat logo*.bmp files in the
+# kernel root. This lets a single kernel tree carry boot logos for different
+# panels/products, e.g.:
+#   logo/rk3506g-pgs-escreen-191/logo_uboot.bmp   (240x536, EScreen 1.91)
+#   logo/rk3506g-pgs-escreen-229/logo_uboot.bmp   (EScreen 2.29)
+# The directory is picked automatically from the DTB name passed by
+# `make <dtb>.img` (same base name as RK_KERNEL_DTS_NAME in the board
+# defconfig), so each board's boot.img embeds its own resource.img.
+DTB_BASE=$(basename "${DTB}" .dtb 2>/dev/null)
+LOGO_SET_DIR=${srctree}/logo/${DTB_BASE}
+if [ -n "${DTB_BASE}" ] && [ -d "${LOGO_SET_DIR}" ]; then
+	LOGO_PATH=${LOGO_SET_DIR}/logo.bmp
+	LOGO_KERNEL_PATH=${LOGO_SET_DIR}/logo_kernel.bmp
+	LOGO_ERROR_PATH=${LOGO_SET_DIR}/logo_error.bmp
+	LOGO_FASTBOOT_PATH=${LOGO_SET_DIR}/logo_fastboot.bmp
+	LOGO_LOADER_PATH=${LOGO_SET_DIR}/logo_loader.bmp
+	LOGO_UBOOT_PATH=${LOGO_SET_DIR}/logo_uboot.bmp
+else
+	LOGO_PATH=${srctree}/logo.bmp
+	LOGO_KERNEL_PATH=${srctree}/logo_kernel.bmp
+	LOGO_ERROR_PATH=${srctree}/logo_error.bmp
+	LOGO_FASTBOOT_PATH=${srctree}/logo_fastboot.bmp
+	LOGO_LOADER_PATH=${srctree}/logo_loader.bmp
+	LOGO_UBOOT_PATH=${srctree}/logo_uboot.bmp
+fi
+
 [ -f ${LOGO_PATH} ] && LOGO=logo.bmp
-
-LOGO_KERNEL_PATH=${srctree}/logo_kernel.bmp
 [ -f ${LOGO_KERNEL_PATH} ] && LOGO_KERNEL=logo_kernel.bmp
-
-LOGO_ERROR_PATH=${srctree}/logo_error.bmp
 [ -f ${LOGO_ERROR_PATH} ] && LOGO_ERROR=logo_error.bmp
-
-LOGO_FASTBOOT_PATH=${srctree}/logo_fastboot.bmp
 [ -f ${LOGO_FASTBOOT_PATH} ] && LOGO_FASTBOOT=logo_fastboot.bmp
-
-LOGO_LOADER_PATH=${srctree}/logo_loader.bmp
 [ -f ${LOGO_LOADER_PATH} ] && LOGO_LOADER=logo_loader.bmp
-
-LOGO_UBOOT_PATH=${srctree}/logo_uboot.bmp
 [ -f ${LOGO_UBOOT_PATH} ] && LOGO_UBOOT=logo_uboot.bmp
 
 KERNEL_IMAGE_PATH=${objtree}/arch/${ARCH}/boot/Image
