@@ -112,11 +112,60 @@ struct uart_hid_desc {
     __le32 reserved;
 } __packed;
 
+/* Keep counters per DT endpoint across unbind/probe, not per transient HID
+ * number. The driver holds a module reference for every active binding. */
+struct uart_hid_stats {
+    struct list_head link;
+    char *path;
+    atomic64_t errors, timeouts, enumerations;
+};
+
+static LIST_HEAD(uart_hid_ports);
+static DEFINE_MUTEX(uart_hid_ports_lock);
+
+static struct uart_hid_stats *uart_hid_port_stats(struct device *dev)
+{
+    struct uart_hid_stats *stats;
+    char *path = dev->of_node ? kasprintf(GFP_KERNEL, "%pOF", dev->of_node) :
+                               kstrdup(dev_name(dev), GFP_KERNEL);
+
+    if (!path)
+        return NULL;
+    mutex_lock(&uart_hid_ports_lock);
+    list_for_each_entry(stats, &uart_hid_ports, link)
+        if (!strcmp(stats->path, path))
+            goto out;
+    stats = kzalloc(sizeof(*stats), GFP_KERNEL);
+    if (stats) {
+        stats->path = path;
+        path = NULL;
+        list_add(&stats->link, &uart_hid_ports);
+    }
+out:
+    mutex_unlock(&uart_hid_ports_lock);
+    kfree(path);
+    return stats;
+}
+
+static void __exit uart_hid_release_stats(void)
+{
+    struct uart_hid_stats *stats, *next;
+
+    list_for_each_entry_safe(stats, next, &uart_hid_ports, link) {
+        list_del(&stats->link);
+        kfree(stats->path);
+        kfree(stats);
+    }
+}
+module_exit(uart_hid_release_stats);
+
 /* The main device structure */
 struct uart_hid {
     struct serdev_device *serdev; /* serial device */
     struct hid_device    *hid;    /* pointer to corresponding HID dev */
     struct uart_hid_desc  hdesc;  /* the HID Descriptor */
+    struct uart_hid_stats *stats;
+    bool desynced; /* one error per run of discarded bytes, under rx_lock */
 
     size_t irepsize; /* input report buffer size */
     size_t idatsize; /* input data buffer size */
@@ -146,6 +195,68 @@ struct uart_hid {
 
     struct mutex        reset_lock;
     struct uarthid_ops *ops;
+};
+
+static ssize_t errors_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+
+    return sysfs_emit(buf, "%lld\n", atomic64_read(&uhid->stats->errors));
+}
+static DEVICE_ATTR_RO(errors);
+
+static ssize_t timeouts_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+
+    return sysfs_emit(buf, "%lld\n", atomic64_read(&uhid->stats->timeouts));
+}
+static DEVICE_ATTR_RO(timeouts);
+
+static ssize_t reenumerations_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+
+    return sysfs_emit(buf, "%lld\n", atomic64_read(&uhid->stats->enumerations) - 1);
+}
+static DEVICE_ATTR_RO(reenumerations);
+
+static ssize_t hid_version_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+
+    return sysfs_emit(buf, "0x%04x\n", le16_to_cpu(uhid->hdesc.bcdVersion));
+}
+static DEVICE_ATTR_RO(hid_version);
+
+/* Count the report ID, but not the UART envelope or its length word. */
+static ssize_t input_max_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+    u16 len = le16_to_cpu(uhid->hdesc.wMaxInputLength);
+
+    return sysfs_emit(buf, "%u\n", len > 2 ? len - 2 : 0);
+}
+static DEVICE_ATTR_RO(input_max);
+
+static ssize_t output_max_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct uart_hid *uhid = dev_get_drvdata(dev);
+    u16 len = le16_to_cpu(uhid->hdesc.wMaxOutputLength);
+
+    return sysfs_emit(buf, "%u\n", len > 2 ? len - 2 : 0);
+}
+static DEVICE_ATTR_RO(output_max);
+
+static struct attribute *uart_hid_attrs[] = {
+    &dev_attr_errors.attr, &dev_attr_timeouts.attr, &dev_attr_reenumerations.attr,
+    &dev_attr_hid_version.attr, &dev_attr_input_max.attr, &dev_attr_output_max.attr,
+    NULL,
+};
+
+static const struct attribute_group uart_hid_group = {
+    .name = "uart_hid",
+    .attrs = uart_hid_attrs,
 };
 
 static const struct uart_hid_quirks {
@@ -202,8 +313,10 @@ static int uart_hid_xfer(struct uart_hid *uhid,
             return -EINVAL;
         }
         /* Discard stale probe traffic, but not a live split input report. */
-        if (!test_bit(UART_HID_WORKING, &uhid->flags))
+        if (!test_bit(UART_HID_WORKING, &uhid->flags)) {
             kfifo_reset(&uhid->rxfifo);
+            uhid->desynced = false;
+        }
         reinit_completion(&uhid->reply);
         uhid->recvbuf = recv_buf;
         uhid->wantsize = recv_len;
@@ -216,6 +329,10 @@ static int uart_hid_xfer(struct uart_hid *uhid,
                  send_len, min(send_len, 8), send_buf, recv_len);
     ret = serdev_device_write(serdev, send_buf, send_len, MAX_SCHEDULE_TIMEOUT);
     if (ret != send_len) {
+        if (ret == -ETIMEDOUT)
+            atomic64_inc(&uhid->stats->timeouts);
+        else
+            atomic64_inc(&uhid->stats->errors);
         dev_err(&serdev->dev, "UART write failed: %d/%d\n", ret, send_len);
         ret = ret < 0 ? ret : -EIO;
         if (recv_len)
@@ -232,6 +349,7 @@ static int uart_hid_xfer(struct uart_hid *uhid,
     }
 
     if (!wait_for_completion_timeout(&uhid->reply, msecs_to_jiffies(timeout_actual))) {
+        atomic64_inc(&uhid->stats->timeouts);
         ret = -ETIMEDOUT;
         goto cancel;
     }
@@ -256,6 +374,7 @@ cancel:
     uhid->recvbuf = NULL;
     /* Never splice a timed-out partial reply into the next transfer. */
     kfifo_reset(&uhid->rxfifo);
+    uhid->desynced = false;
     mutex_unlock(&uhid->rx_lock);
     return ret;
 }
@@ -350,6 +469,7 @@ static int uart_hid_get_report(struct uart_hid *uhid,
     /* wLength */
     ret_count = le16_to_cpup((__le16 *)(uhid->idatbuf + sizeof(__le32)));
     if (ret_count != (sizeof(__le16) + recv_len)) {
+        atomic64_inc(&uhid->stats->errors);
         return -EIO;
     }
 
@@ -357,6 +477,7 @@ static int uart_hid_get_report(struct uart_hid *uhid,
     memcpy(recv_buf, uhid->idatbuf + sizeof(__le32) + sizeof(__le16), recv_len);
 
     if (report_id && recv_len && recv_buf[0] != report_id) {
+        atomic64_inc(&uhid->stats->errors);
         dev_err(&uhid->serdev->dev,
                 "device returned incorrect report (%d vs %d expected)\n",
                 recv_buf[0], report_id);
@@ -595,6 +716,8 @@ static int uart_hid_execute_reset(struct uart_hid *uhid)
 
     ret = uart_hid_xfer(uhid, uhid->odatbuf, odatlen, uhid->irawbuf, irawlen, 3000);
     if (ret || (le16_to_cpup((__le16 *)(uhid->irawbuf + sizeof(__le32))) != 0x0000)) {
+        if (!ret)
+            atomic64_inc(&uhid->stats->errors);
         dev_err(&uhid->serdev->dev, "failed to reset device.\n");
         ret = ret < 0 ? ret : -EIO;
     }
@@ -662,6 +785,7 @@ static bool uart_hid_rx_packet(struct uart_hid *uhid)
     length = get_unaligned_le16(header + sizeof(__le32));
 
     if (magic == UART_HID_MAGIC_INDAT) {
+        uhid->desynced = false;
         /*
          * Report descriptors start with raw HID bytes, not a length.
          * Only a zero word (reset or unsupported command) is a short ACK.
@@ -679,6 +803,7 @@ static bool uart_hid_rx_packet(struct uart_hid *uhid)
     /* IREP length includes the length word, but not the magic. */
     size = sizeof(__le32) + length;
     if (!length || length == sizeof(__le16)) {
+        uhid->desynced = false;
         n = kfifo_out(fifo, header, sizeof(header));
         return n == sizeof(header);
     }
@@ -688,6 +813,7 @@ static bool uart_hid_rx_packet(struct uart_hid *uhid)
                              length, uhid->irepsize);
         goto desync;
     }
+    uhid->desynced = false;
     if (kfifo_len(fifo) < size)
         return false;
 
@@ -696,14 +822,18 @@ static bool uart_hid_rx_packet(struct uart_hid *uhid)
         if (uhid->hid->group != HID_GROUP_RMI)
             pm_wakeup_event(&uhid->serdev->dev, 0);
 
-        hid_input_report(uhid->hid, HID_INPUT_REPORT,
-                         uhid->irepbuf + sizeof(header),
-                         size - sizeof(header), 1);
+        if (hid_input_report(uhid->hid, HID_INPUT_REPORT,
+                             uhid->irepbuf + sizeof(header),
+                             size - sizeof(header), 1) < 0)
+            atomic64_inc(&uhid->stats->errors);
     }
     return true;
 
 desync:
     /* Invalid magic or unsolicited IDAT: scan for the next frame. */
+    if (!uhid->desynced)
+        atomic64_inc(&uhid->stats->errors);
+    uhid->desynced = true;
     kfifo_skip(fifo);
     return true;
 }
@@ -724,6 +854,9 @@ static int uart_hid_recv(struct serdev_device *serdev, const u8 *data,
                    msecs_to_jiffies(UART_HID_RX_STALL_TIMEOUT_MS))) {
         dev_warn_ratelimited(&serdev->dev, "discarding %u stalled RX bytes\n",
                              kfifo_len(fifo));
+        if (!uhid->desynced)
+            atomic64_inc(&uhid->stats->timeouts);
+        uhid->desynced = false;
         kfifo_reset(fifo);
     }
     uhid->last_rx = jiffies;
@@ -1087,6 +1220,7 @@ static int uart_hid_fetch_hid_descriptor(struct uart_hid *uhid)
      * bytes 2-3 -> bcdVersion (has to be 1.00) */
     /* check bcdVersion == 1.0 */
     if (le16_to_cpu(hdesc->bcdVersion) != 0x0100) {
+        atomic64_inc(&uhid->stats->errors);
         dev_err(&uhid->serdev->dev,
                 "unexpected hid descriptor bcdVersion (0x%04hx)\n",
                 le16_to_cpu(hdesc->bcdVersion));
@@ -1096,6 +1230,7 @@ static int uart_hid_fetch_hid_descriptor(struct uart_hid *uhid)
     /* Descriptor length should be 30 bytes as per the specification */
     dsize = le16_to_cpu(hdesc->wHIDDescLength);
     if (dsize != (sizeof(struct uart_hid_desc) - sizeof(__le16))) {
+        atomic64_inc(&uhid->stats->errors);
         dev_err(&uhid->serdev->dev,
                 "weird size of hid descriptor (%u)\n", dsize);
         return -ENODEV;
@@ -1137,6 +1272,9 @@ int uart_hid_core_probe(struct serdev_device *serdev, struct uarthid_ops *ops,
         return -ENOMEM;
 
     uhid->ops = ops;
+    uhid->stats = uart_hid_port_stats(&serdev->dev);
+    if (!uhid->stats)
+        return -ENOMEM;
 
     ret = uart_hid_core_power_up(uhid);
     if (ret)
@@ -1215,6 +1353,10 @@ int uart_hid_core_probe(struct serdev_device *serdev, struct uarthid_ops *ops,
             hid_err(serdev, "can't add hid device: %d\n", ret);
         goto err_mem_free;
     }
+
+    atomic64_inc(&uhid->stats->enumerations);
+    if (devm_device_add_group(&serdev->dev, &uart_hid_group))
+        dev_warn(&serdev->dev, "UART-HID diagnostics unavailable\n");
 
     return 0;
 
