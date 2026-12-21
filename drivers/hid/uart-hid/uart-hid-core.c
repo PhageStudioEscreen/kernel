@@ -29,7 +29,7 @@
 #include <linux/slab.h>
 #include <linux/pm.h>
 #include <linux/device.h>
-#include <linux/wait.h>
+#include <linux/completion.h>
 #include <linux/err.h>
 #include <linux/string.h>
 #include <linux/list.h>
@@ -68,7 +68,6 @@
 
 /* flags */
 #define UART_HID_WORKING    0
-#define UART_HID_RX_PENDING 1
 
 /* power state */
 #define UART_HID_PWR_ON    0x00
@@ -80,34 +79,19 @@
 
 #define UART_HID_TIMEOUT_AUTO 0x00000000
 
-/*
- * Truncation guard.
- *
- * A peer that gets reset, or a line with bad noise, can leave a packet
- * announcing more payload than it ever sends. Such a packet must never be
- * held at the head of the rx FIFO indefinitely: every report received after
- * it queues up behind it and gets parsed as its tail, so one truncated
- * packet would poison all following data.
- *
- * A packet that is merely split across chunks grows continuously, so the
- * guard is an idle timeout measured from the last received byte: once an
- * incomplete packet has not grown for this long, its remaining bytes are
- * never coming and it is dropped. Chunks of one packet arrive back to back
- * (a report of the maximum size, ~4 KiB, only needs ~40 ms on the wire at
- * 1 Mbaud), so this is far beyond any legitimate gap inside a packet.
- */
+/* dMagic followed by wLength (or the first two descriptor bytes). */
+#define UART_HID_HEADER_SIZE (sizeof(__le32) + sizeof(__le16))
 #define UART_HID_RX_STALL_TIMEOUT_MS 500
 
 /* debug option */
 static bool debug = false;
-module_param(debug, bool, 0444);
-MODULE_PARM_DESC(debug, "print a lot of debug information");
+module_param(debug, bool, 0644);
+MODULE_PARM_DESC(debug, "Log UART HID setup and command transfers to the console");
 
-#define uart_hid_dbg(uhid, fmt, arg...)                       \
-    do {                                                      \
-        if (debug)                                            \
-            dev_printk(KERN_DEBUG, &(uhid)->serdev->dev, fmt, \
-                       ##arg);                                \
+#define uart_hid_dbg(uhid, fmt, arg...)                    \
+    do {                                                   \
+        if (READ_ONCE(debug))                              \
+            dev_info(&(uhid)->serdev->dev, fmt, ##arg);     \
     } while (0)
 
 struct uart_hid_desc {
@@ -144,30 +128,22 @@ struct uart_hid {
     u8 *odatbuf; /* output data/report buffer */
     u8 *irawbuf; /* input raw buffer */
 
-    u8 *recvbuf;  /* receive buffer */
-    u16 recvsize; /* actual receive size */
-    u16 wantsize; /* want receive size */
-
-    struct kfifo fifo; /* staging FIFO for serdev input */
-    struct kfifo rxfifo; /* lossless rx FIFO: partial reports survive
-                          * chunk boundaries */
-
-    /*
-     * State of the incomplete packet at the head of the rx FIFO; only
-     * ever touched from the serdev receive callback.
-     */
-    bool rx_waiting;                /* head packet buffered but incomplete */
-    unsigned long rx_stall_jiffies; /* last byte received while waiting */
-
-    u32 rx_flush_gen;  /* bumped to ask the rx callback to drop the rx
-                        * FIFO before accepting the next received byte */
-    u32 rx_flush_done; /* last rx_flush_gen serviced by the rx callback */
+    /* Protect the stream and pending reply against timeout and resize. */
+    struct mutex rx_lock;
+    struct kfifo rxfifo;
+    unsigned long last_rx;
+    struct completion reply;
+    u8 *recvbuf; /* caller's buffer, NULL when no reply is pending */
+    u16 recvsize;
+    u16 wantsize;
+    unsigned int rx_bytes;
+    unsigned int rx_chunks;
+    u8 rx_head[UART_HID_HEADER_SIZE];
 
     unsigned long flags;    /* device flags */
     unsigned long quirks;   /* Various quirks */
     u32           baudrate; /* current baudrate */
 
-    wait_queue_head_t   wait; /* For waiting the interrupt */
     struct mutex        reset_lock;
     struct uarthid_ops *ops;
 };
@@ -215,86 +191,73 @@ static int uart_hid_xfer(struct uart_hid *uhid,
                          u8 *recv_buf, int recv_len, u32 timeout)
 {
     struct serdev_device *serdev = uhid->serdev;
-    u32                   timeout_actual;
+    u32                   timeout_actual = timeout;
     int                   ret;
 
-    /* if need recv, set bit before send */
+    /* Arm the reply before writing: RX may run before write returns. */
     if (recv_len) {
-        /* set wantsize */
-        uhid->recvsize = 0;
-        uhid->wantsize = recv_len;
-        if (recv_len < (sizeof(__le32) + sizeof(__le16))) {
+        mutex_lock(&uhid->rx_lock);
+        if (recv_len < UART_HID_HEADER_SIZE || recv_len > kfifo_size(&uhid->rxfifo)) {
+            mutex_unlock(&uhid->rx_lock);
             return -EINVAL;
         }
-
-        /*
-         * Ask the rx callback to drop whatever is buffered before it
-         * accepts the reply. The reply to a command that has not been
-         * sent yet cannot already be in the rx FIFO, so everything
-         * there is stale: the tail of a packet the peer never finished,
-         * or leftovers of an earlier transfer that timed out. Keeping it
-         * would let this transfer be satisfied by stale bytes plus the
-         * fresh reply, i.e. hand back corrupt data with success instead
-         * of failing - much worse than the -EIO it would report anyway.
-         *
-         * The FIFO is only ever touched from the rx callback, so the
-         * drop is requested through a generation counter rather than
-         * done here (a kfifo_reset() from this context would race with
-         * the kfifo_in() in the callback).
-         */
-        uhid->rx_flush_gen++;
-
-        set_bit(UART_HID_RX_PENDING, &uhid->flags);
+        /* Discard stale probe traffic, but not a live split input report. */
+        if (!test_bit(UART_HID_WORKING, &uhid->flags))
+            kfifo_reset(&uhid->rxfifo);
+        reinit_completion(&uhid->reply);
+        uhid->recvbuf = recv_buf;
+        uhid->wantsize = recv_len;
+        uhid->rx_bytes = 0;
+        uhid->rx_chunks = 0;
+        mutex_unlock(&uhid->rx_lock);
     }
 
-    if (send_len) {
-        uart_hid_dbg(uhid, "%s: send %*ph\n", __func__, send_len,
-                     send_buf);
-
-        ret = serdev_device_write(serdev, send_buf, send_len,
-                                  MAX_SCHEDULE_TIMEOUT);
-
-        if (ret != send_len) {
-            clear_bit(UART_HID_RX_PENDING, &uhid->flags);
-            return ret < 0 ? ret : -EIO;
-        }
+    uart_hid_dbg(uhid, "TX %d bytes: %*ph, expected RX=%d\n",
+                 send_len, min(send_len, 8), send_buf, recv_len);
+    ret = serdev_device_write(serdev, send_buf, send_len, MAX_SCHEDULE_TIMEOUT);
+    if (ret != send_len) {
+        dev_err(&serdev->dev, "UART write failed: %d/%d\n", ret, send_len);
+        ret = ret < 0 ? ret : -EIO;
+        if (recv_len)
+            goto cancel;
+        return ret;
     }
 
-    if (recv_len) {
-        if (timeout == UART_HID_TIMEOUT_AUTO) {
-            u32 xfer_time  = (recv_len * 10 * 1000 / uhid->baudrate);
-            timeout_actual = xfer_time < 25 ? 50 : 50 + xfer_time;
-        } else {
-            timeout_actual = timeout;
-        }
+    if (!recv_len)
+        return 0;
 
-        uart_hid_dbg(uhid, "%s: read %d byte, timeout %u ms...\n",
-                     __func__, recv_len, timeout_actual);
-
-        if (!wait_event_timeout(
-                uhid->wait,
-                !test_bit(UART_HID_RX_PENDING, &uhid->flags),
-                msecs_to_jiffies(timeout_actual))) {
-            clear_bit(UART_HID_RX_PENDING, &uhid->flags);
-            uart_hid_dbg(uhid, "%s: read timeout\n", __func__);
-            return -EIO;
-        }
-
-        if (uhid->recvsize != uhid->wantsize) {
-            /* dMagic + 0x00 + 0x00  indicates that
-               the device's function is not implemented */
-            if ((uhid->recvsize == (sizeof(__le32) + sizeof(__le16))) &&
-                (le16_to_cpup((__le16 *)(uhid->recvbuf + sizeof(__le32))) == 0x0000)) {
-                return -ENOSYS;
-            } else {
-                return -EIO;
-            }
-        }
-
-        memcpy(recv_buf, uhid->recvbuf, uhid->recvsize);
+    if (timeout == UART_HID_TIMEOUT_AUTO) {
+        u32 xfer_time = recv_len * 10 * 1000 / uhid->baudrate;
+        timeout_actual = xfer_time < 25 ? 50 : 50 + xfer_time;
     }
 
-    return 0;
+    if (!wait_for_completion_timeout(&uhid->reply, msecs_to_jiffies(timeout_actual))) {
+        ret = -ETIMEDOUT;
+        goto cancel;
+    }
+
+    /* Log once per reply, not per fragment or keyboard input report. */
+    uart_hid_dbg(uhid, "RX IDAT %u/%d bytes, chunks=%u rx=%u first=%*ph\n",
+                 uhid->recvsize, recv_len, uhid->rx_chunks, uhid->rx_bytes,
+                 (int)sizeof(uhid->rx_head), uhid->rx_head);
+
+    /* A short IDAT with a zero length means "not implemented". */
+    return uhid->recvsize == recv_len ? 0 : -ENOSYS;
+
+cancel:
+    mutex_lock(&uhid->rx_lock);
+    if (ret == -ETIMEDOUT)
+        dev_err(&serdev->dev,
+                "reply timeout %u ms: tx=%*ph expected=%d rx=%u chunks=%u buffered=%u first=%*ph\n",
+                timeout_actual, min(send_len, 8), send_buf, recv_len,
+                uhid->rx_bytes, uhid->rx_chunks, kfifo_len(&uhid->rxfifo),
+                min_t(unsigned int, uhid->rx_bytes, sizeof(uhid->rx_head)),
+                uhid->rx_head);
+    uhid->recvbuf = NULL;
+    /* Never splice a timed-out partial reply into the next transfer. */
+    kfifo_reset(&uhid->rxfifo);
+    mutex_unlock(&uhid->rx_lock);
+    return ret;
 }
 
 static int uart_hid_fetch_reg(struct uart_hid *uhid, __le16 reg,
@@ -303,6 +266,9 @@ static int uart_hid_fetch_reg(struct uart_hid *uhid, __le16 reg,
     int    ret;
     size_t odatlen = 0;
     size_t irawlen = len + sizeof(__le32);
+
+    if (irawlen > uhid->irawsize)
+        return -EINVAL;
 
     /* dMagic */
     *(__le32 *)(uhid->odatbuf + odatlen) = cpu_to_le32(UART_HID_MAGIC_OUTDAT);
@@ -349,6 +315,9 @@ static int uart_hid_get_report(struct uart_hid *uhid,
     size_t odatlen = 0;
     size_t idatlen = sizeof(__le32) + sizeof(__le16) + recv_len;
     size_t ret_count;
+
+    if (idatlen > uhid->idatsize)
+        return -EINVAL;
 
     uart_hid_dbg(uhid, "%s\n", __func__);
 
@@ -668,302 +637,113 @@ out_unlock:
 }
 
 /*
- * Record that the rx FIFO head holds an incomplete packet, and when it
- * last grew. Called from the receive callback at every point where bytes
- * are deliberately kept for the next chunk.
+ * Consume one frame or one byte of noise. Leave incomplete frames in the
+ * FIFO, including headers split across serdev callbacks. Called with rx_lock.
  */
-static void uart_hid_rx_stall(struct uart_hid *uhid)
+static bool uart_hid_rx_packet(struct uart_hid *uhid)
 {
-    uhid->rx_waiting = true;
-    uhid->rx_stall_jiffies = jiffies;
-}
+    struct kfifo *fifo = &uhid->rxfifo;
+    u8 header[UART_HID_HEADER_SIZE];
+    u32 magic, size;
+    u16 length;
+    unsigned int n;
 
-/*
- * The head packet was consumed or dropped, so nothing is pending any more.
- */
-static void uart_hid_rx_resume(struct uart_hid *uhid)
-{
-    uhid->rx_waiting = false;
-}
+    n = kfifo_out_peek(fifo, header, sizeof(header));
+    if (n < sizeof(__le32))
+        return false;
 
-/*
- * Discard the whole rx FIFO, draining it in bounded steps so the scratch
- * buffer always fits regardless of how much was buffered.
- *
- * Must be called from the serdev receive callback only: that is the only
- * context which touches the rx FIFO, and kfifo_reset() from anywhere else
- * would race with the kfifo_in() below it.
- */
-static u32 uart_hid_rx_drop(struct uart_hid *uhid)
-{
-    u8  scratch[64];
-    u32 dropped = 0;
+    magic = get_unaligned_le32(header);
+    if (magic != UART_HID_MAGIC_INREP &&
+        (magic != UART_HID_MAGIC_INDAT || !uhid->recvbuf))
+        goto desync;
+    if (n < sizeof(header))
+        return false;
 
-    while (kfifo_len(&uhid->rxfifo)) {
-        u32 n = min_t(u32, kfifo_len(&uhid->rxfifo), sizeof(scratch));
-        int ret;
+    length = get_unaligned_le16(header + sizeof(__le32));
 
-        ret = kfifo_out(&uhid->rxfifo, scratch, n);
-        if (ret <= 0)
-            break;
+    if (magic == UART_HID_MAGIC_INDAT) {
+        /*
+         * Report descriptors start with raw HID bytes, not a length.
+         * Only a zero word (reset or unsupported command) is a short ACK.
+         */
+        size = length ? uhid->wantsize : sizeof(header);
+        if (kfifo_len(fifo) < size)
+            return false;
 
-        dropped += n;
+        uhid->recvsize = kfifo_out(fifo, uhid->recvbuf, size);
+        uhid->recvbuf = NULL;
+        complete(&uhid->reply);
+        return true;
     }
 
-    return dropped;
+    /* IREP length includes the length word, but not the magic. */
+    size = sizeof(__le32) + length;
+    if (!length || length == sizeof(__le16)) {
+        n = kfifo_out(fifo, header, sizeof(header));
+        return n == sizeof(header);
+    }
+    if (length < sizeof(__le16) || size > uhid->irepsize) {
+        dev_warn_ratelimited(&uhid->serdev->dev,
+                             "invalid IREP length %u (buffer %zu)\n",
+                             length, uhid->irepsize);
+        goto desync;
+    }
+    if (kfifo_len(fifo) < size)
+        return false;
+
+    n = kfifo_out(fifo, uhid->irepbuf, size);
+    if (n == size && test_bit(UART_HID_WORKING, &uhid->flags)) {
+        if (uhid->hid->group != HID_GROUP_RMI)
+            pm_wakeup_event(&uhid->serdev->dev, 0);
+
+        hid_input_report(uhid->hid, HID_INPUT_REPORT,
+                         uhid->irepbuf + sizeof(header),
+                         size - sizeof(header), 1);
+    }
+    return true;
+
+desync:
+    /* Invalid magic or unsolicited IDAT: scan for the next frame. */
+    kfifo_skip(fifo);
+    return true;
 }
 
-/*
- * serdev receive callback.
- *
- * Every incoming byte goes into a dedicated rx FIFO; packets are
- * consumed from it only once they are complete. Nothing is ever thrown
- * away while the stream might just be split across serdev chunks: the
- * tty layer delivers each received chunk exactly once and does not
- * re-deliver unaccepted bytes, so consuming a partial report and
- * returning would silently drop its tail. Partial packets therefore
- * stay buffered in the FIFO until the next chunk completes them.
- *
- * Consumption semantics match the original driver:
- *  - INDAT while a transfer is RX_PENDING is consumed by exactly
- *    uhid->wantsize bytes (the response length the xfer asked for),
- *    because the register-fetch replies of this device do not reliably
- *    echo a packet length in wLength; a zero wLength is the 6-byte
- *    "function not implemented" ack.
- *  - INREP is framed by its wLength field: the whole packet is
- *    dMagic(4) + wLength bytes, wLength counting itself and the
- *    payload; payload starts at irepbuf + 6.
- *  - Anything else (garbage, unsolicited INDAT, impossible lengths)
- *    is resynced by discarding a single byte, as before.
- *
- * Incomplete packets are dropped instead of being held forever, which is
- * what protects the FIFO against bit errors and a peer that dies
- * mid-transmission. Two rules cover it:
- *  - a chunk that arrives while the head packet has not grown for
- *    UART_HID_RX_STALL_TIMEOUT_MS proves the peer abandoned it, so whatever
- *    is buffered is dropped before the new bytes are accepted;
- *  - right before waiting for a reply, a request asks for the whole FIFO
- *    to be dropped, because the reply to a command that was not sent yet
- *    cannot be buffered.
- * Without these, one truncated packet would block every report behind it,
- * and a truncated INDAT would even let a later transfer succeed on stale
- * bytes plus the fresh response.
- *
- * The rx FIFO is sized to hold any full packet (max(irepsize,
- * idatsize) + 64), so a well-formed INREP always fits; a header
- * promising more than that is treated as desync.
- */
 static int uart_hid_recv(struct serdev_device *serdev, const u8 *data,
                          size_t count)
 {
     struct uart_hid *uhid = serdev_device_get_drvdata(serdev);
-    u32              avail, stale;
-    int              ret;
-    int              in;
+    struct kfifo *fifo = &uhid->rxfifo;
+    size_t used = 0;
 
-    /*
-     * Drop a request-armed flush first: everything buffered belongs to a
-     * packet the peer never finished, or to a transfer that already timed
-     * out, and must not count as the beginning of the reply a later
-     * transfer waits for.
-     */
-    if (READ_ONCE(uhid->rx_flush_gen) != uhid->rx_flush_done) {
-        WRITE_ONCE(uhid->rx_flush_done, READ_ONCE(uhid->rx_flush_gen));
-        uart_hid_rx_resume(uhid);
+    mutex_lock(&uhid->rx_lock);
+    if (!kfifo_initialized(fifo))
+        goto out;
 
-        stale = uart_hid_rx_drop(uhid);
-        if (stale)
-            dev_warn_ratelimited(&uhid->serdev->dev,
-                                 "%s: drop %u stale rx byte\n",
-                                 __func__, stale);
-    } else if (uhid->rx_waiting &&
-               time_after(jiffies, uhid->rx_stall_jiffies +
-                                  msecs_to_jiffies(UART_HID_RX_STALL_TIMEOUT_MS))) {
-        /*
-         * The peer stopped in the middle of a packet, so the bytes still
-         * buffered can never be completed: they are not the tail of a
-         * split packet, they are the head of the next one. Drop them
-         * before accepting this chunk, otherwise the two would be glued
-         * together and reported as one corrupt packet.
-         */
-        uart_hid_rx_resume(uhid);
+    if (!kfifo_is_empty(fifo) &&
+        time_after(jiffies, uhid->last_rx +
+                   msecs_to_jiffies(UART_HID_RX_STALL_TIMEOUT_MS))) {
+        dev_warn_ratelimited(&serdev->dev, "discarding %u stalled RX bytes\n",
+                             kfifo_len(fifo));
+        kfifo_reset(fifo);
+    }
+    uhid->last_rx = jiffies;
 
-        stale = uart_hid_rx_drop(uhid);
-        if (stale)
-            dev_warn_ratelimited(&uhid->serdev->dev,
-                                 "%s: incomplete packet, drop %u byte\n",
-                                 __func__, stale);
+    if (uhid->recvbuf) {
+        if (uhid->rx_bytes < sizeof(uhid->rx_head))
+            memcpy(uhid->rx_head + uhid->rx_bytes, data,
+                   min(count, sizeof(uhid->rx_head) - uhid->rx_bytes));
+        uhid->rx_bytes += count;
+        uhid->rx_chunks++;
     }
 
-    /*
-     * The rx FIFO always has room for one whole fresh packet, so a
-     * chunk larger than the free space can only be line noise on top
-     * of a nearly full buffer; trim it before kfifo_in() so the FIFO
-     * never truncates silently.
-     */
-    avail = kfifo_size(&uhid->rxfifo) - kfifo_len(&uhid->rxfifo);
-    if (count > avail) {
-        dev_err_ratelimited(&uhid->serdev->dev,
-                            "%s: rx fifo overflow, drop %zu byte\n",
-                            __func__, count - avail);
-        data += count - avail;
-        count = avail;
+    /* A chunk may contain the end of one frame and several more frames. */
+    while (used < count) {
+        used += kfifo_in(fifo, data + used, count - used);
+        while (uart_hid_rx_packet(uhid))
+            ;
     }
-
-    in = kfifo_in(&uhid->rxfifo, data, count);
-    if (WARN_ON(in != (int)count))
-        return count;
-
-next_packet:
-    /*
-     * Loop: consume every whole packet currently buffered. RX_PENDING
-     * and WORKING are re-read each iteration (as the original driver
-     * did); both are only ever changed from the context waiting on
-     * RX_PENDING, which cannot re-arm until this call returns, except
-     * for a race that merely moves a packet to the next iteration.
-     */
-    for (;;) {
-        u32 used;
-        u32 insize;
-        u16 pmagic, pwlength;
-        int pending, working;
-
-        used = kfifo_len(&uhid->rxfifo);
-        if (used < sizeof(__le32) + sizeof(__le16)) {
-            /* Header split across chunks: keep it for the next one. */
-            uart_hid_rx_stall(uhid);
-            break;
-        }
-
-        ret = kfifo_out_peek(&uhid->rxfifo, uhid->irepbuf,
-                             sizeof(__le32) + sizeof(__le16));
-        if (ret != sizeof(__le32) + sizeof(__le16))
-            break;
-
-        pmagic  = le16_to_cpup((__le16 *)(uhid->irepbuf + 2));  /* == dMagic */
-        pwlength = le16_to_cpup((__le16 *)(uhid->irepbuf + sizeof(__le32)));
-
-        pending = test_bit(UART_HID_RX_PENDING, &uhid->flags);
-        working = test_bit(UART_HID_WORKING, &uhid->flags);
-
-        if (pending && pmagic == (__u16)UART_HID_MAGIC_INDAT) {
-            /* Solicited response: consume exactly what the xfer wants. */
-            u16 wantsize = uhid->wantsize;
-
-            /* A zero wLength is the 6-byte "not implemented" ack. */
-            if (pwlength == 0x0000)
-                wantsize = sizeof(__le32) + sizeof(__le16);
-
-            if (used < wantsize) {
-                /* Response split across chunks: keep it. */
-                uart_hid_rx_stall(uhid);
-                break;
-            }
-
-            ret = kfifo_out(&uhid->rxfifo, uhid->recvbuf, wantsize);
-            if (ret != wantsize) {
-                dev_err(&uhid->serdev->dev,
-                        "%s: rx underflow (%d/%d)\n", __func__, ret, wantsize);
-                clear_bit(UART_HID_RX_PENDING, &uhid->flags);
-                wake_up(&uhid->wait);
-                return count;
-            }
-
-            uart_hid_rx_resume(uhid);
-            uhid->recvsize = wantsize;
-            uart_hid_dbg(uhid, "%s: read %*ph\n", __func__,
-                         uhid->recvsize, uhid->recvbuf);
-
-            clear_bit(UART_HID_RX_PENDING, &uhid->flags);
-            wake_up(&uhid->wait);
-            goto next_packet;
-        }
-
-        if (pmagic == (__u16)UART_HID_MAGIC_INREP) {
-            if (pwlength == 0x0000) {
-                dev_warn_ratelimited(&uhid->serdev->dev,
-                                     "%s: zero input report, drop\n", __func__);
-                ret = kfifo_out(&uhid->rxfifo, uhid->irepbuf,
-                                min(used, (u32)(sizeof(__le32) + sizeof(__le16))));
-                uart_hid_rx_resume(uhid);
-                goto next_packet;
-            }
-
-            if (pwlength < 2) {
-                dev_err_ratelimited(&uhid->serdev->dev,
-                                    "%s: length underflow (%d)\n",
-                                    __func__, pwlength);
-                goto desync;
-            }
-
-            insize = sizeof(__le32) + pwlength;
-            if (insize > kfifo_size(&uhid->rxfifo)) {
-                dev_err_ratelimited(&uhid->serdev->dev,
-                                    "%s: length overflow (%u), drop\n",
-                                    __func__, insize);
-                goto desync;   /* can never complete: resync */
-            }
-
-            if (used < insize) {
-                /* Payload split across chunks: keep it. */
-                uart_hid_rx_stall(uhid);
-                break;
-            }
-
-            ret = kfifo_out(&uhid->rxfifo, uhid->irepbuf, insize);
-            if (ret != insize) {
-                dev_err(&uhid->serdev->dev,
-                        "%s: rx underflow (%d/%d)\n", __func__, ret, insize);
-                return count;
-            }
-
-            uart_hid_rx_resume(uhid);
-
-            if (working) {
-                uart_hid_dbg(uhid, "%s: input (%d) done\n", __func__, insize);
-
-                if (uhid->hid->group != HID_GROUP_RMI)
-                    pm_wakeup_event(&uhid->serdev->dev, 0);
-
-                hid_input_report(uhid->hid, HID_INPUT_REPORT,
-                                 uhid->irepbuf + sizeof(__le32) + sizeof(__le16),
-                                 pwlength - sizeof(__le16), 1);
-            } else {
-                uart_hid_dbg(uhid, "%s: input (%d) drop, not working\n",
-                             __func__, insize);
-            }
-            goto next_packet;
-        }
-
-        if (pmagic == (__u16)UART_HID_MAGIC_INDAT) {
-            /*
-             * A reply outside a pending transfer cannot belong to any
-             * command of ours. Its wLength is not trustworthy on this
-             * device, so crawl it away one byte at a time instead of
-             * guessing how much to drop.
-             */
-            dev_warn_ratelimited(&uhid->serdev->dev,
-                                 "%s: unexpected input data report, drop\n",
-                                 __func__);
-            goto desync;
-        }
-
-    desync:
-        /*
-         * Garbage (invalid dMagic, unsolicited INDAT, impossible or
-         * truncated length): drop ONE byte at a time, exactly like the
-         * original driver, so a misaligned resync can never swallow the
-         * head of the packet that follows the garbage.
-         */
-        ret = kfifo_out(&uhid->rxfifo, uhid->irepbuf, 1);
-        if (!ret)
-            break;      /* drained: nothing left to resync */
-
-        uart_hid_rx_resume(uhid);
-        uart_hid_dbg(uhid, "%s: desync, discard %d byte\n", __func__, ret);
-        goto next_packet;
-    }
-
+out:
+    mutex_unlock(&uhid->rx_lock);
     return count;
 }
 
@@ -1002,8 +782,7 @@ static void uart_hid_free_buffers(struct uart_hid *uhid)
     if (uhid->irawbuf)
         kfree(uhid->irawbuf);
 
-    if (uhid->recvbuf)
-        kfree(uhid->recvbuf);
+    kfifo_free(&uhid->rxfifo);
 
     uhid->irepbuf = NULL;
     uhid->idatbuf = NULL;
@@ -1019,8 +798,10 @@ static void uart_hid_free_buffers(struct uart_hid *uhid)
 
 static int uart_hid_alloc_buffers(struct uart_hid *uhid, size_t irepsize, size_t idatsize, size_t odatsize)
 {
-    uhid->irepsize = sizeof(__le32) + sizeof(__le16) + irepsize;
-    uhid->idatsize = sizeof(__le32) + sizeof(__le16) + idatsize;
+    int ret;
+
+    uhid->irepsize = UART_HID_HEADER_SIZE + irepsize;
+    uhid->idatsize = UART_HID_HEADER_SIZE + idatsize;
     uhid->odatsize = sizeof(__le32) + /* dMagic */
                      sizeof(__le16) + /* wReg */
                      sizeof(__le16) + /* wCommand */
@@ -1028,22 +809,25 @@ static int uart_hid_alloc_buffers(struct uart_hid *uhid, size_t irepsize, size_t
                      sizeof(__le16) + /* wReg */
                      sizeof(__le16) + /* wLength */
                      odatsize;
-    uhid->irawsize = HID_MAX_DESCRIPTOR_SIZE;
+    uhid->irawsize = sizeof(__le32) + HID_MAX_DESCRIPTOR_SIZE;
 
     uhid->irepbuf = kzalloc(uhid->irepsize, GFP_KERNEL);
     uhid->idatbuf = kzalloc(uhid->idatsize, GFP_KERNEL);
     uhid->odatbuf = kzalloc(uhid->odatsize, GFP_KERNEL);
     uhid->irawbuf = kzalloc(uhid->irawsize, GFP_KERNEL);
 
-    uhid->recvbuf = kzalloc(HID_MAX_DESCRIPTOR_SIZE, GFP_KERNEL);
-
-    if (!uhid->irepbuf || !uhid->idatbuf || !uhid->odatbuf ||
-        !uhid->recvbuf || !uhid->irawbuf) {
+    if (!uhid->irepbuf || !uhid->idatbuf || !uhid->odatbuf || !uhid->irawbuf) {
         uart_hid_free_buffers(uhid);
         return -ENOMEM;
     }
 
-    return 0;
+    /* A complete frame must fit even before HID parses the report sizes. */
+    ret = kfifo_alloc(&uhid->rxfifo,
+                      max3(uhid->irepsize, uhid->idatsize, uhid->irawsize),
+                      GFP_KERNEL);
+    if (ret)
+        uart_hid_free_buffers(uhid);
+    return ret;
 }
 
 static int uart_hid_get_raw_report(struct hid_device *hid,
@@ -1066,10 +850,12 @@ static int uart_hid_get_raw_report(struct hid_device *hid,
         count--;
     }
 
+    mutex_lock(&uhid->reset_lock);
     ret = uart_hid_get_report(
         uhid,
         report_type == HID_FEATURE_REPORT ? UART_HID_RTYPE_FEATURE : UART_HID_RTYPE_INPUT,
         report_id, buf, count);
+    mutex_unlock(&uhid->reset_lock);
 
     /* count also the report id */
     if (ret > 0 && (report_id == 0))
@@ -1224,12 +1010,12 @@ static int uart_hid_start(struct hid_device *hid)
     if (odatsize > HID_MAX_BUFFER_SIZE)
         odatsize = HID_MAX_BUFFER_SIZE;
 
+    /* The serdev port is already live while HID sizes its reports. */
+    mutex_lock(&uhid->rx_lock);
     uart_hid_free_buffers(uhid);
     ret = uart_hid_alloc_buffers(uhid, irepsize, idatsize, odatsize);
-    if (ret)
-        return ret;
-
-    return 0;
+    mutex_unlock(&uhid->rx_lock);
+    return ret;
 }
 
 static void uart_hid_stop(struct hid_device *hid)
@@ -1293,6 +1079,9 @@ static int uart_hid_fetch_hid_descriptor(struct uart_hid *uhid)
         return -ENODEV;
     }
 
+    uart_hid_dbg(uhid, "HID descriptor: %*ph\n",
+                 (int)(sizeof(*hdesc) - sizeof(__le16)), &hdesc->wHIDDescLength);
+
     /* Validate the length of HID descriptor, the 4 first bytes:
      * bytes 0-1 -> length
      * bytes 2-3 -> bcdVersion (has to be 1.00) */
@@ -1311,7 +1100,10 @@ static int uart_hid_fetch_hid_descriptor(struct uart_hid *uhid)
                 "weird size of hid descriptor (%u)\n", dsize);
         return -ENODEV;
     }
-    uart_hid_dbg(uhid, "hid descriptor: %*ph\n", dsize, &uhid->hdesc);
+    dev_info(&uhid->serdev->dev,
+             "HID descriptor OK: %04x:%04x, report descriptor %u bytes\n",
+             le16_to_cpu(hdesc->wVendorID), le16_to_cpu(hdesc->wProductID),
+             le16_to_cpu(hdesc->wReportDescLength));
     return 0;
 }
 
@@ -1356,7 +1148,8 @@ int uart_hid_core_probe(struct serdev_device *serdev, struct uarthid_ops *ops,
 
     uhid->hdesc.wHIDDescRegister = cpu_to_le16(hid_descriptor_address);
 
-    init_waitqueue_head(&uhid->wait);
+    init_completion(&uhid->reply);
+    mutex_init(&uhid->rx_lock);
     mutex_init(&uhid->reset_lock);
 
     /* we need to allocate the command buffer without knowing the maximum
@@ -1388,33 +1181,14 @@ int uart_hid_core_probe(struct serdev_device *serdev, struct uarthid_ops *ops,
 
     serdev_device_set_flow_control(serdev, false);
 
-    ret = kfifo_alloc(&uhid->fifo, 512, GFP_KERNEL);
-    if (ret) {
-        dev_err(&serdev->dev, "can't allocate fifo: %d\n", ret);
-        goto err_serdev;
-    }
-
-    /*
-     * The rx FIFO must be big enough to hold any full packet (the largest
-     * possible dMagic + wLength + payload: irepsize, or idatsize for
-     * descriptor fetches) with slack, so kfifo_in() never accepts partial
-     * data and reports can straddle arbitrary serdev chunk boundaries.
-     */
-    ret = kfifo_alloc(&uhid->rxfifo,
-                      max(uhid->irepsize, uhid->idatsize) + 64, GFP_KERNEL);
-    if (ret) {
-        dev_err(&serdev->dev, "can't allocate rx fifo: %d\n", ret);
-        goto err_staging_fifo;
-    }
-
     ret = uart_hid_fetch_hid_descriptor(uhid);
     if (ret)
-        goto err_rxfifo_free;
+        goto err_serdev;
 
     hid = hid_allocate_device();
     if (IS_ERR(hid)) {
         ret = PTR_ERR(hid);
-        goto err_rxfifo_free;
+        goto err_serdev;
     }
 
     uhid->hid = hid;
@@ -1447,12 +1221,6 @@ int uart_hid_core_probe(struct serdev_device *serdev, struct uarthid_ops *ops,
 err_mem_free:
     hid_destroy_device(hid);
 
-err_rxfifo_free:
-    kfifo_free(&uhid->rxfifo);
-
-err_staging_fifo:
-    kfifo_free(&uhid->fifo);
-
 err_serdev:
     serdev_device_close(serdev);
 
@@ -1471,9 +1239,6 @@ void uart_hid_core_remove(struct serdev_device *serdev)
     hid_destroy_device(hid);
 
     serdev_device_close(serdev);
-
-    kfifo_free(&uhid->rxfifo);
-    kfifo_free(&uhid->fifo);
 
     uart_hid_free_buffers(uhid);
 
