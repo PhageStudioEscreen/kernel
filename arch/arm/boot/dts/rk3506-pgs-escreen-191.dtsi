@@ -27,7 +27,25 @@
 		simple-audio-card,codec {
 			sound-dai = <&es8311>;
 		};
-    };  
+	};
+
+	/* Main microphone on ACODEC_MIC_P/N. Keep the ES8311 AEC pair separate. */
+	acodec_sound: acodec-sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "rk3506-acodec-mic";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <1024>;
+		simple-audio-card,bitclock-master = <&mic_codec>;
+		simple-audio-card,frame-master = <&mic_codec>;
+
+		simple-audio-card,cpu {
+			sound-dai = <&sai4>;
+		};
+
+		mic_codec: simple-audio-card,codec {
+			sound-dai = <&audio_codec>;
+		};
+	};
 
 	gpio-keys {
 		compatible = "gpio-keys";
@@ -100,11 +118,13 @@
 		bt_en: bt-en {
 			label = "bt_en";
 			gpios = <&gpio2 RK_PA4 GPIO_ACTIVE_LOW>;
+			default-state = "on";
 			linux,default-trigger = "none";
 		};
 		wifi_en: wifi-en {
 			label = "wifi_en";
 			gpios = <&gpio2 RK_PA5 GPIO_ACTIVE_LOW>;
+			default-state = "on";
 			linux,default-trigger = "none";
 		};
 	};
@@ -358,6 +378,14 @@
 };
 
 /**********audio**********/
+
+&audio_codec {
+	status = "okay";
+};
+
+&sai4 {
+	status = "okay";
+};
 
 &sai1 {
 	status = "okay";
