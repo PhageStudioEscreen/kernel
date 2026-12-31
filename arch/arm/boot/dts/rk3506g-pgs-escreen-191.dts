@@ -60,3 +60,9 @@
 	dr_mode = "host";
 	status = "okay";
 };
+
+/* Linux owns WDT0. Leave the second counter available to the other core. */
+&wdt0 {
+	timeout-sec = <30>;
+	status = "okay";
+};
